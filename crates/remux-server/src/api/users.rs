@@ -30,7 +30,7 @@ use axum_anyhow::ApiResult as Result;
 use remux_sdks::remux::Username;
 
 use super::{
-    items::{ItemsQueryResultBuilder, get_items, item, items, items_flat},
+    items::{ItemsQueryResultBuilder, get_items, items, items_flat},
     mock_items,
     shows::{livetv_view_item, next_up_candidates},
 };
@@ -1528,45 +1528,102 @@ pub async fn users_get_by_id(
     .into_response())
 }
 
+/// The user a `/users/{userId}/items` route answers as: the one in the path,
+/// like Jellyfin, so an admin (or an API key) gets that user's view, marks and
+/// per-user collections. Only that user or an admin may ask for someone else.
+/// A path id that matches no user keeps answering as the session user, as
+/// these routes did when they ignored the path (clients send ids such as the
+/// nil UUID), and so does one that isn't a UUID.
+async fn path_user(
+    state: &AppState,
+    session: &auth::AuthSession,
+    user_id: &str,
+) -> Result<User> {
+    let Ok(user_id) = user_id.parse::<Uuid>() else {
+        return Ok(session
+            .user
+            .clone());
+    };
+    if user_id
+        == session
+            .user
+            .id
+    {
+        return Ok(session
+            .user
+            .clone());
+    }
+    let Some(user) = User::get_by_id(
+        &state
+            .ctx
+            .db,
+        &user_id,
+    )
+    .await?
+    else {
+        return Ok(session
+            .user
+            .clone());
+    };
+    if !session
+        .user
+        .is_admin
+    {
+        return Err(anyhow::anyhow!("Forbidden").context_forbidden("Forbidden"));
+    }
+    Ok(user)
+}
+
 #[get("/users/{user_id}/items/{id}")]
 pub async fn users_items_get(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Path((_user_id, id)): Path<(Uuid, Uuid)>,
-    Query(q): Query<api::GetItemsQuery>,
-    Query(single): Query<super::items::SingleItemQuery>,
+    Path((user_id, id)): Path<(Uuid, Uuid)>,
+    q: Query<api::GetItemsQuery>,
+    single: Query<super::items::SingleItemQuery>,
 ) -> Result<impl IntoResponse> {
-    return Ok(Json(
-        item(
-            state,
-            session,
-            id,
-            q.fields
-                .as_deref(),
-            !single.remux_skip_sources,
-        )
-        .await?
-        .context_not_found("item not found")?,
+    let user = path_user(&state, &session, &user_id.to_string()).await?;
+    super::items::items_get(
+        State(state),
+        session,
+        auth::TargetUser(user),
+        Path(id),
+        q,
+        single,
     )
-    .into_response());
+    .await
 }
 
 #[get("/users/{user_id}/items")]
 pub async fn users_items(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    Path(user_id): Path<String>,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
-    items(State(state), session, Query(q)).await
+    let user = path_user(&state, &session, &user_id).await?;
+    items(
+        State(state),
+        auth::AuthSession { user, ..session },
+        Query(q),
+    )
+    .await
 }
 
 #[get("/users/{user_id}/items/latest")]
 pub async fn users_items_latest(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    Path(user_id): Path<String>,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
-    items_flat(State(state), session, Query(q)).await
+    let user = path_user(&state, &session, &user_id).await?;
+    items_flat(
+        State(state),
+        auth::AuthSession { user, ..session },
+        Query(q),
+    )
+    .await
 }
 
 #[query]
@@ -5658,6 +5715,172 @@ mod e2e_tests {
         };
         assert_eq!(titles("Likes").await, ["Alpha", "Charlie"]);
         assert_eq!(titles("Dislikes").await, ["Bravo", "Delta"]);
+    }
+
+    /// `/users/{userId}/items`, `/users/{userId}/items/{id}` and
+    /// `/users/{userId}/items/latest` answer as the user in the path, like
+    /// Jellyfin: an admin (or an API key) reading another user's watchlist
+    /// gets that user's marks, not their own. A non-admin still can't read
+    /// someone else's.
+    #[tokio::test]
+    async fn users_items_answer_as_the_user_in_the_path() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let admin_auth = auth_header_with_token(&token);
+        let admin_id = get_user_id(&server, &admin_auth).await;
+        let mut other = db::User::new_with_password(
+            String::new(),
+            "watchlist-other".into(),
+            "pw",
+            None,
+        )
+        .unwrap();
+        other
+            .save(db)
+            .await
+            .unwrap();
+        let other_id = other
+            .id
+            .to_string();
+        let external_ids = db::ExternalIds {
+            imdb: db::NonEmptyString::try_new("tt3300101".to_string()).ok(),
+            ..Default::default()
+        };
+        let mut film = db::Media {
+            id: Uuid::from(&db::MediaIdRaw {
+                kind: db::MediaKind::Movie,
+                external_ids: external_ids.clone(),
+                season: None,
+                episode: None,
+            }),
+            title: "Alpha".into(),
+            kind: db::MediaKind::Movie,
+            external_ids,
+            released_at: Some(
+                chrono::Utc::now().naive_utc() - chrono::Duration::days(365),
+            ),
+            // Out digitally, so browse doesn't hide it as theatrical-only.
+            digital_released_at: Some(
+                chrono::Utc::now().naive_utc() - chrono::Duration::days(30),
+            ),
+            ..Default::default()
+        };
+        film.save(db)
+            .await
+            .unwrap();
+        let get = |path: String, auth: &str| {
+            server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(auth).unwrap(),
+                )
+        };
+
+        server
+            .post(&format!("/remux/users/{other_id}/watchlist/{}", film.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&admin_auth).unwrap(),
+            )
+            .await
+            .assert_status_ok();
+
+        let watchlist = |uid: String| {
+            let req = get(format!("/users/{uid}/items"), &admin_auth)
+                .add_query_param("Recursive", "true")
+                .add_query_param("IsWatchlist", "true");
+            async move {
+                req.await
+                    .json::<serde_json::Value>()["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| {
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(watchlist(other_id.clone()).await, ["Alpha"]);
+        assert!(
+            watchlist(admin_id.clone())
+                .await
+                .is_empty()
+        );
+
+        let mark = |uid: String| {
+            let req = get(format!("/users/{uid}/items/{}", film.id), &admin_auth);
+            async move {
+                req.await
+                    .json::<serde_json::Value>()["Remux"]["Watchlist"]
+                    .clone()
+            }
+        };
+        assert_eq!(mark(other_id.clone()).await, true);
+        assert_eq!(mark(admin_id.clone()).await, false);
+
+        let latest = |uid: String, only_watchlist: bool| {
+            let mut req = get(format!("/users/{uid}/items/latest"), &admin_auth);
+            if only_watchlist {
+                req = req.add_query_param("IsWatchlist", "true");
+            }
+            async move {
+                req.await
+                    .json::<serde_json::Value>()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| {
+                        i["Name"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        // The film is in latest at all; only the user state differs.
+        assert!(
+            latest(admin_id.clone(), false)
+                .await
+                .contains(&"Alpha".to_string())
+        );
+        assert_eq!(latest(other_id.clone(), true).await, ["Alpha"]);
+        assert!(
+            latest(admin_id.clone(), true)
+                .await
+                .is_empty()
+        );
+
+        let login = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "watchlist-other", "Pw": "pw" }))
+            .await;
+        let other_auth = auth_header_with_token(
+            login.json::<serde_json::Value>()["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+        for path in [
+            format!("/users/{admin_id}/items?Recursive=true&IsWatchlist=true"),
+            format!("/users/{admin_id}/items/{}", film.id),
+            format!("/users/{admin_id}/items/latest"),
+        ] {
+            get(path, &other_auth)
+                .expect_failure()
+                .await
+                .assert_status(http::StatusCode::FORBIDDEN);
+        }
     }
 
     /// Another update to the same row (here a played-state change) must not
